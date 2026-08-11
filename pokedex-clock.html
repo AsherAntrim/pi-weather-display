@@ -1,0 +1,686 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=1024, height=600, initial-scale=1.0">
+<title>Pokédex Weather Battle</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { width: 1024px; height: 600px; overflow: hidden; background: #000;
+    font-family: 'Press Start 2P', monospace; image-rendering: pixelated; cursor: none; }
+  #c { width: 1024px; height: 600px; display: block; image-rendering: pixelated; }
+  .scan { position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+    pointer-events: none; z-index: 10;
+    background: repeating-linear-gradient(0deg, rgba(0,0,0,0.04) 0px, rgba(0,0,0,0.04) 1px, transparent 1px, transparent 3px); }
+</style>
+</head>
+<body>
+<canvas id="c" width="1024" height="600"></canvas>
+<div class="scan"></div>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const W = 1024, H = 600, API = '/api/current';
+
+// ========== SPRITES ==========
+const imgs = {};
+const urls = {
+  lucarioBack: 'https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/back/448.png',
+  charizard: 'https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/6.png',
+  flareon: 'https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/136.png',
+  politoed: 'https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/186.png',
+  raikou: 'https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/243.png',
+  articuno: 'https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/144.png',
+  pidgeot: 'https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/18.png',
+  castform: 'https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/351.png',
+  tentacruel: 'https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/73.png',
+  groudon: 'https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/383.png',
+};
+for (const [k, u] of Object.entries(urls)) {
+  const i = new Image(); i.crossOrigin = 'anonymous'; i.src = u; imgs[k] = i;
+}
+
+function drawSpr(name, x, y, s, flash) {
+  const img = imgs[name];
+  if (!img?.complete || !img.naturalWidth) return;
+  const w = 96 * s, h = 96 * s;
+  if (flash > 0) {
+    const oc = document.createElement('canvas');
+    oc.width = img.naturalWidth; oc.height = img.naturalHeight;
+    const ox = oc.getContext('2d');
+    ox.drawImage(img, 0, 0);
+    ox.globalCompositeOperation = 'source-atop';
+    ox.globalAlpha = flash; ox.fillStyle = '#FFF'; ox.fillRect(0, 0, oc.width, oc.height);
+    ctx.imageSmoothingEnabled = false; ctx.drawImage(oc, x, y, w, h);
+  } else { ctx.imageSmoothingEnabled = false; ctx.drawImage(img, x, y, w, h); }
+}
+
+// ========== STATE ==========
+let wx = null, frame = 0, phase = 'intro', introTimer = 0;
+let textQ = [], curText = '', dispText = '', charIdx = 0, tTimer = 0, tDone = false, tWait = 0, mIdx = 0;
+let lastTime = 0;
+let hpE = { c: 100, t: 100 }, hpP = { c: 100, t: 100 };
+let ePos = { x: 640, y: 40 }, pPos = { x: 80, y: 200 };
+let shk = { x: 0, y: 0, i: 0 }, particles = [], projectiles = [], dmgNums = [], flashA = 0;
+let atkCD = 0, nextAtk = 25000;
+let clouds = [];
+let stars = [];
+
+// Init stars
+for (let i = 0; i < 100; i++) {
+  stars.push({ x: Math.random() * W, y: Math.random() * 300, sz: Math.random() * 2 + 0.5,
+    ph: Math.random() * Math.PI * 2, sp: 0.012 + Math.random() * 0.025 });
+}
+// Init clouds
+for (let i = 0; i < 6; i++) {
+  clouds.push({ x: Math.random() * W, y: 30 + Math.random() * 120, w: 80 + Math.random() * 120,
+    h: 25 + Math.random() * 20, speed: 0.15 + Math.random() * 0.25, opacity: 0.15 + Math.random() * 0.15 });
+}
+
+// ========== DYNAMIC BACKGROUND ==========
+function getTimeOfDay() {
+  const h = new Date().getHours();
+  if (h >= 21 || h < 5) return 'night';
+  if (h >= 5 && h < 7) return 'dawn';
+  if (h >= 7 && h < 8) return 'sunrise';
+  if (h >= 8 && h < 10) return 'morning';
+  if (h >= 10 && h < 16) return 'midday';
+  if (h >= 16 && h < 18) return 'afternoon';
+  if (h >= 18 && h < 20) return 'sunset';
+  return 'dusk'; // 20-21
+}
+
+function getSkyColors(tod) {
+  const palettes = {
+    night:     ['#060610', '#0a0a1e', '#101030'],
+    dawn:      ['#1a0c28', '#3a1840', '#704050'],
+    sunrise:   ['#704050', '#C06848', '#E8A860'],
+    morning:   ['#2888C8', '#50A8E0', '#78C0F0'],
+    midday:    ['#1878C0', '#3898E0', '#58B0F0'],
+    afternoon: ['#2880B8', '#4898D0', '#E8B868'],
+    sunset:    ['#601838', '#C04828', '#E88040'],
+    dusk:      ['#1a0c28', '#100820', '#0a0a1e'],
+  };
+  return palettes[tod] || palettes.night;
+}
+
+function getWeatherDarken() {
+  if (!wx) return 0;
+  const r = wx.rain_rate_inhr || 0;
+  const w = wx.wind_speed_mph || 0;
+  if (r > 0.3 && w > 10) return 0.45; // storm
+  if (r > 0.1) return 0.25; // rain
+  if (r > 0) return 0.12; // drizzle
+  return 0;
+}
+
+function lerpColor(a, b, t) {
+  const pa = [parseInt(a.slice(1,3),16), parseInt(a.slice(3,5),16), parseInt(a.slice(5,7),16)];
+  const pb = [parseInt(b.slice(1,3),16), parseInt(b.slice(3,5),16), parseInt(b.slice(5,7),16)];
+  const r = Math.round(pa[0] + (pb[0]-pa[0]) * t);
+  const g = Math.round(pa[1] + (pb[1]-pa[1]) * t);
+  const bl = Math.round(pa[2] + (pb[2]-pa[2]) * t);
+  return `rgb(${r},${g},${bl})`;
+}
+
+function drawDynamicBg() {
+  const tod = getTimeOfDay();
+  const [c1, c2, c3] = getSkyColors(tod);
+  const darken = getWeatherDarken();
+
+  // Sky gradient
+  const grad = ctx.createLinearGradient(0, 0, 0, 380);
+  grad.addColorStop(0, c1); grad.addColorStop(0.5, c2); grad.addColorStop(1, c3);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, 450);
+
+  // Weather darkening overlay
+  if (darken > 0) {
+    ctx.fillStyle = `rgba(10,10,20,${darken})`;
+    ctx.fillRect(0, 0, W, 450);
+  }
+
+  // Stars (only at night/dawn/dusk)
+  if (['night', 'dawn', 'dusk'].includes(tod)) {
+    const starAlpha = tod === 'night' ? 1 : 0.4;
+    for (const s of stars) {
+      s.ph += s.sp;
+      const a = (0.25 + Math.sin(s.ph) * 0.35 + 0.3) * starAlpha * (1 - darken);
+      if (a > 0.05) {
+        ctx.globalAlpha = a; ctx.fillStyle = '#D0D8F8';
+        ctx.fillRect(Math.floor(s.x), Math.floor(s.y), Math.ceil(s.sz), Math.ceil(s.sz));
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // Sun (day) or Moon (night)
+  const hour = new Date().getHours() + new Date().getMinutes() / 60;
+  if (hour >= 7 && hour < 20) {
+    // Sun - arcs across sky
+    const sunProg = (hour - 7) / 13; // 0 at 7am, 1 at 8pm
+    const sunX = 100 + sunProg * (W - 200);
+    const sunY = 200 - Math.sin(sunProg * Math.PI) * 170; // arc
+    const sunSize = (tod === 'sunrise' || tod === 'sunset') ? 24 : 18;
+    const glowSize = (tod === 'sunrise' || tod === 'sunset') ? 140 : 90;
+    const glowColor = (tod === 'sunrise' || tod === 'sunset') ?
+      'rgba(240,160,60,0.3)' : 'rgba(255,240,180,0.2)';
+
+    // Glow
+    const sg = ctx.createRadialGradient(sunX, sunY, sunSize * 0.5, sunX, sunY, glowSize);
+    sg.addColorStop(0, glowColor);
+    sg.addColorStop(0.5, glowColor.replace(/[\d.]+\)$/, '0.05)'));
+    sg.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = sg; ctx.fillRect(sunX - glowSize, sunY - glowSize, glowSize * 2, glowSize * 2);
+    // Sun body
+    ctx.fillStyle = (tod === 'sunrise' || tod === 'sunset') ? '#F0A040' : '#F8E870';
+    ctx.beginPath(); ctx.arc(sunX, sunY, sunSize, 0, Math.PI * 2); ctx.fill();
+    if (darken > 0.2) {
+      // Sun hidden by clouds
+      ctx.fillStyle = `rgba(80,80,100,${darken * 1.5})`;
+      ctx.beginPath(); ctx.arc(sunX, sunY, sunSize + 4, 0, Math.PI * 2); ctx.fill();
+    }
+  } else if (hour >= 20 || hour < 7) {
+    // Moon
+    const moonProg = hour >= 20 ? (hour - 20) / 11 : (hour + 4) / 11;
+    const moonX = 120 + moonProg * (W - 240);
+    const moonY = 180 - Math.sin(moonProg * Math.PI) * 150;
+    const mg = ctx.createRadialGradient(moonX, moonY, 8, moonX, moonY, 100);
+    mg.addColorStop(0, 'rgba(180,190,230,0.25)');
+    mg.addColorStop(0.5, 'rgba(100,110,170,0.06)');
+    mg.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = mg; ctx.fillRect(moonX - 100, moonY - 100, 200, 200);
+    ctx.fillStyle = '#C0C8E0';
+    ctx.beginPath(); ctx.arc(moonX, moonY, 14, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#A0A8C8';
+    ctx.beginPath(); ctx.arc(moonX + 3, moonY - 3, 11, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // Clouds (more when rainy/cloudy)
+  const cloudMult = darken > 0.2 ? 0.5 : darken > 0 ? 0.35 : 0.12;
+  const isDay = hour >= 7 && hour < 20;
+  for (const c of clouds) {
+    c.x += c.speed;
+    if (c.x > W + c.w) c.x = -c.w;
+    const co = isDay ? (darken > 0.2 ? '#505868' : '#D8E0E8') : '#1a1a2e';
+    ctx.globalAlpha = c.opacity + cloudMult;
+    ctx.fillStyle = co;
+    // Cloud shape from overlapping ellipses
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y, c.w * 0.5, c.h * 0.5, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(c.x - c.w * 0.25, c.y + 5, c.w * 0.35, c.h * 0.4, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(c.x + c.w * 0.25, c.y + 3, c.w * 0.4, c.h * 0.45, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  // Rain particles
+  if (wx && (wx.rain_rate_inhr || 0) > 0) {
+    const rate = Math.min(wx.rain_rate_inhr * 6, 10);
+    if (frame % 2 === 0) {
+      for (let i = 0; i < rate; i++) {
+        particles.push({ x: Math.random() * W, y: -5, vx: -1.5, vy: 10 + Math.random() * 6,
+          life: 55, maxLife: 55, color: isDay ? 'rgba(80,120,180,0.35)' : 'rgba(70,100,160,0.3)',
+          size: 1, type: 'rain' });
+      }
+    }
+  }
+
+  // Occasional lightning flash during storms
+  if (darken > 0.3 && Math.random() < 0.003) {
+    flashA = 0.15 + Math.random() * 0.2;
+  }
+
+  // Platforms (tinted by time of day)
+  const platColor = isDay ? (darken > 0.2 ? '#3a3a48' : '#8a8878') : '#2a2a3e';
+  const platEdge = isDay ? (darken > 0.2 ? '#4a4a58' : '#a09880') : '#3a3a52';
+  const platHi = isDay ? 'rgba(200,200,180,0.15)' : 'rgba(80,100,160,0.2)';
+
+  // Enemy platform
+  const ep = ctx.createRadialGradient(720, 235, 15, 720, 235, 210);
+  ep.addColorStop(0, platColor); ep.addColorStop(1, isDay ? '#706858' : '#1a1a2e');
+  ctx.fillStyle = ep;
+  ctx.beginPath(); ctx.ellipse(720, 235, 210, 30, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = platEdge; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.ellipse(720, 235, 210, 30, 0, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = platHi; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.ellipse(720, 232, 205, 26, 0, Math.PI, Math.PI * 2); ctx.stroke();
+
+  // Player platform
+  const pp = ctx.createRadialGradient(230, 420, 15, 230, 420, 250);
+  pp.addColorStop(0, platColor); pp.addColorStop(1, isDay ? '#605848' : '#141428');
+  ctx.fillStyle = pp;
+  ctx.beginPath(); ctx.ellipse(230, 420, 250, 36, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = platEdge; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.ellipse(230, 420, 250, 36, 0, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = platHi; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.ellipse(230, 417, 245, 32, 0, Math.PI, Math.PI * 2); ctx.stroke();
+
+  // Bottom area
+  ctx.fillStyle = isDay ? (darken > 0.2 ? '#181820' : '#303028') : '#0a0a16';
+  ctx.fillRect(0, 442, W, H - 442);
+}
+
+// ========== WEATHER STAT PANELS ==========
+function drawWeatherPanels() {
+  if (!wx) return;
+
+  // --- LEFT PANEL: Key outdoor stats ---
+  const px = 16, py = 120, pw = 170, ph = 200;
+  ctx.fillStyle = 'rgba(6,6,14,0.82)';
+  ctx.fillRect(px, py, pw, ph);
+  ctx.strokeStyle = '#3a4a7a'; ctx.lineWidth = 2;
+  ctx.strokeRect(px + 1, py + 1, pw - 2, ph - 2);
+
+  // Header
+  ctx.fillStyle = 'rgba(40,50,90,0.6)';
+  ctx.fillRect(px + 3, py + 3, pw - 6, 18);
+  ctx.fillStyle = '#8898C0'; ctx.font = '8px "Press Start 2P"';
+  ctx.fillText('OUTDOOR', px + 10, py + 16);
+
+  // Temperature (big)
+  ctx.fillStyle = '#F8A830'; ctx.font = '28px "Press Start 2P"';
+  ctx.shadowColor = '#D07020'; ctx.shadowBlur = 8;
+  ctx.fillText(`${(wx.temperature_f||0).toFixed(0)}°`, px + 12, py + 58);
+  ctx.shadowBlur = 0;
+
+  // Feels like
+  ctx.fillStyle = '#C0A060'; ctx.font = '9px "Press Start 2P"';
+  ctx.fillText(`Feels ${(wx.feels_like_f||0).toFixed(0)}°F`, px + 10, py + 76);
+
+  // Humidity
+  ctx.fillStyle = '#68A8F0'; ctx.font = '9px "Press Start 2P"';
+  ctx.fillText(`HUM  ${wx.humidity||0}%`, px + 10, py + 98);
+
+  // Dew point
+  const dew = wx.dewpoint_f || 0;
+  const dewCol = dew >= 75 ? '#F05050' : dew >= 65 ? '#F0A030' : dew >= 55 ? '#E0D040' : '#50C050';
+  const dewLbl = dew >= 75 ? 'OPPRESSIVE' : dew >= 65 ? 'MUGGY' : dew >= 55 ? 'STICKY' : 'DRY';
+  ctx.fillStyle = dewCol; ctx.font = '9px "Press Start 2P"';
+  ctx.fillText(`DEW  ${dew.toFixed(0)}°F`, px + 10, py + 118);
+  ctx.font = '7px "Press Start 2P"';
+  ctx.fillText(dewLbl, px + 10, py + 132);
+
+  // Wind
+  ctx.fillStyle = '#88C8B8'; ctx.font = '9px "Press Start 2P"';
+  ctx.fillText(`WND ${(wx.wind_speed_mph||0).toFixed(1)}`, px + 10, py + 152);
+  ctx.font = '8px "Press Start 2P"';
+  ctx.fillText(`${wx.wind_dir_cardinal||''} G${(wx.wind_gust_mph||0).toFixed(0)}`, px + 10, py + 166);
+
+  // Pressure
+  ctx.fillStyle = '#A088C8'; ctx.font = '8px "Press Start 2P"';
+  ctx.fillText(`${(wx.pressure_rel_inhg||0).toFixed(2)}" Hg`, px + 10, py + 186);
+
+  // --- RIGHT PANEL: Rain/UV/Indoor ---
+  const rx = W - 186, ry = 120, rw = 170, rh = 160;
+  ctx.fillStyle = 'rgba(6,6,14,0.82)';
+  ctx.fillRect(rx, ry, rw, rh);
+  ctx.strokeStyle = '#3a4a7a'; ctx.lineWidth = 2;
+  ctx.strokeRect(rx + 1, ry + 1, rw - 2, rh - 2);
+
+  // Header
+  ctx.fillStyle = 'rgba(40,50,90,0.6)';
+  ctx.fillRect(rx + 3, ry + 3, rw - 6, 18);
+  ctx.fillStyle = '#8898C0'; ctx.font = '8px "Press Start 2P"';
+  ctx.fillText('CONDITIONS', rx + 10, ry + 16);
+
+  // Rain
+  const rr = wx.rain_rate_inhr || 0;
+  ctx.fillStyle = rr > 0 ? '#5090D0' : '#506880';
+  ctx.font = '9px "Press Start 2P"';
+  ctx.fillText(`RAIN ${(wx.daily_rain_in||0).toFixed(2)}"`, rx + 10, ry + 40);
+  if (rr > 0) {
+    ctx.fillStyle = '#70A8D8'; ctx.font = '8px "Press Start 2P"';
+    ctx.fillText(`${rr.toFixed(2)} in/hr`, rx + 10, ry + 54);
+  }
+
+  // UV
+  const uv = wx.uv_index || 0;
+  ctx.fillStyle = uv > 6 ? '#F05050' : uv > 3 ? '#F0D040' : '#50C050';
+  ctx.font = '9px "Press Start 2P"';
+  ctx.fillText(`UV ${uv.toFixed(0)}`, rx + 10, ry + 76);
+  ctx.fillStyle = '#A0A0B0'; ctx.font = '8px "Press Start 2P"';
+  ctx.fillText(`${(wx.solar_radiation||0).toFixed(0)} W/m²`, rx + 70, ry + 76);
+
+  // Divider
+  ctx.strokeStyle = '#2a3a5a'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(rx + 10, ry + 88); ctx.lineTo(rx + rw - 10, ry + 88); ctx.stroke();
+
+  // Indoor
+  ctx.fillStyle = 'rgba(40,50,90,0.6)';
+  ctx.fillRect(rx + 3, ry + 92, rw - 6, 16);
+  ctx.fillStyle = '#8898C0'; ctx.font = '7px "Press Start 2P"';
+  ctx.fillText('🏠 INDOOR', rx + 10, ry + 104);
+
+  ctx.fillStyle = '#E8C060'; ctx.font = '16px "Press Start 2P"';
+  ctx.fillText(`${(wx.indoor_temp_f||0).toFixed(0)}°F`, rx + 10, ry + 130);
+  ctx.fillStyle = '#90A0C0'; ctx.font = '10px "Press Start 2P"';
+  ctx.fillText(`${wx.indoor_humidity||0}%`, rx + 100, ry + 130);
+
+  // Rain totals
+  ctx.fillStyle = '#506880'; ctx.font = '7px "Press Start 2P"';
+  ctx.fillText(`Wk ${(wx.weekly_rain_in||0).toFixed(1)}"  Mo ${(wx.monthly_rain_in||0).toFixed(1)}"`, rx + 10, ry + 150);
+}
+
+// ========== HUDs ==========
+function drawBox(x, y, w, h) {
+  ctx.fillStyle = 'rgba(8,8,18,0.88)';
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = '#3a4a7a'; ctx.lineWidth = 3;
+  ctx.strokeRect(x+1, y+1, w-2, h-2);
+  ctx.strokeStyle = '#1e2e4e'; ctx.lineWidth = 1;
+  ctx.strokeRect(x+4, y+4, w-8, h-8);
+}
+
+function drawHP(x, y, w, h, pct) {
+  ctx.fillStyle = '#101020'; ctx.fillRect(x, y, w, h);
+  const c = pct < 20 ? '#E02020' : pct < 50 ? '#E0A020' : '#20C020';
+  const fw = Math.max(0, Math.min(w-4, (pct/100)*(w-4)));
+  if (fw > 0) {
+    ctx.shadowColor = c; ctx.shadowBlur = 5;
+    ctx.fillStyle = c; ctx.fillRect(x+2, y+2, fw, h-4);
+    ctx.shadowBlur = 0;
+  }
+  ctx.strokeStyle = '#3a4a7a'; ctx.lineWidth = 1; ctx.strokeRect(x, y, w, h);
+}
+
+function drawEnemyHUD() {
+  if (!wx) return;
+  drawBox(200, 16, 360, 80);
+  ctx.fillStyle = '#D8D8F0'; ctx.font = '16px "Press Start 2P"';
+  ctx.fillText(getWxName(), 214, 42);
+  ctx.fillStyle = '#7878A8'; ctx.font = '12px "Press Start 2P"';
+  ctx.fillText(`Lv${Math.round(wx.temperature_f||0)}`, 470, 42);
+  ctx.fillStyle = '#7878A8'; ctx.font = '10px "Press Start 2P"';
+  ctx.fillText('HP', 214, 62);
+  drawHP(252, 50, 270, 14, hpE.c);
+  ctx.fillStyle = '#5858A0'; ctx.font = '9px "Press Start 2P"';
+  ctx.fillText(`${Math.round(hpE.c)}/100`, 440, 82);
+}
+
+function drawPlayerHUD() {
+  if (!wx) return;
+  drawBox(540, 290, 430, 105);
+  ctx.fillStyle = '#D8D8F0'; ctx.font = '16px "Press Start 2P"';
+  ctx.fillText('LUCARIO', 554, 316);
+  ctx.fillStyle = '#7878A8'; ctx.font = '12px "Press Start 2P"';
+  ctx.fillText(`Lv${Math.round(wx.indoor_temp_f||72)}`, 860, 316);
+  ctx.fillStyle = '#7878A8'; ctx.font = '10px "Press Start 2P"';
+  ctx.fillText('HP', 554, 340);
+  drawHP(592, 328, 340, 14, hpP.c);
+  // EXP
+  ctx.fillStyle = '#101020'; ctx.fillRect(592, 360, 340, 7);
+  ctx.shadowColor = '#3888F8'; ctx.shadowBlur = 3;
+  ctx.fillStyle = '#3888F8';
+  ctx.fillRect(594, 362, Math.min(336, ((wx.indoor_humidity||40)/100)*336), 3);
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = '#3a4a7a'; ctx.lineWidth = 1; ctx.strokeRect(592, 360, 340, 7);
+  ctx.fillStyle = '#4848A0'; ctx.font = '7px "Press Start 2P"'; ctx.fillText('EXP', 554, 368);
+  ctx.fillStyle = '#5858A0'; ctx.font = '9px "Press Start 2P"';
+  ctx.fillText(`${Math.round(hpP.c)}/100`, 860, 384);
+}
+
+// ========== TEXT BOX (slower) ==========
+function drawTextBox(text, cursor) {
+  const bx = 18, by = 464, bw = W - 36, bh = 124;
+  ctx.fillStyle = 'rgba(6,6,14,0.94)';
+  ctx.fillRect(bx, by, bw, bh);
+  ctx.strokeStyle = '#3a4a7a'; ctx.lineWidth = 3;
+  ctx.strokeRect(bx+2, by+2, bw-4, bh-4);
+  ctx.strokeStyle = '#1e2e4e'; ctx.lineWidth = 1;
+  ctx.strokeRect(bx+6, by+6, bw-12, bh-12);
+  ctx.fillStyle = '#D0D0E8'; ctx.font = '14px "Press Start 2P"';
+  const lines = wrap(text, 48);
+  for (let i = 0; i < Math.min(lines.length, 3); i++) ctx.fillText(lines[i], bx+18, by+32+i*28);
+}
+function wrap(t, m) {
+  const w = t.split(' '), l = []; let c = '';
+  for (const x of w) { if ((c+' '+x).trim().length > m) { l.push(c.trim()); c = x; } else c = (c+' '+x).trim(); }
+  if (c) l.push(c.trim()); return l;
+}
+
+// ========== CLOCK ==========
+function drawClock() {
+  const n = new Date(), h = n.getHours(), h12 = h%12||12;
+  const m = String(n.getMinutes()).padStart(2,'0'), s = String(n.getSeconds()).padStart(2,'0');
+  const ap = h >= 12 ? 'PM' : 'AM';
+  ctx.fillStyle = 'rgba(4,4,12,0.75)';
+  ctx.fillRect(W-275, 0, 275, 52);
+  ctx.strokeStyle = '#1e2e4e'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(W-275, 52); ctx.lineTo(W, 52); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(W-275, 0); ctx.lineTo(W-275, 52); ctx.stroke();
+  ctx.fillStyle = '#68A8F0'; ctx.font = '18px "Press Start 2P"';
+  ctx.shadowColor = '#3060C0'; ctx.shadowBlur = 10;
+  ctx.fillText(`${h12}:${m}:${s} ${ap}`, W-262, 24); ctx.shadowBlur = 0;
+  const ds = ['SUN','MON','TUE','WED','THU','FRI','SAT'];
+  const ms = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
+  ctx.fillStyle = '#5060A0'; ctx.font = '10px "Press Start 2P"';
+  ctx.fillText(`${ds[n.getDay()]}  ${ms[n.getMonth()]} ${n.getDate()}, ${n.getFullYear()}`, W-262, 44);
+}
+
+// ========== ATTACKS (RARE) ==========
+function rand(n) { return (Math.random()-0.5)*n*2; }
+function screenShake(i) { shk.i = i; }
+function flashScreen(a) { flashA = a; }
+function spawnP(x,y,ct,col,sz) {
+  for(let i=0;i<ct;i++) particles.push({x,y,vx:(Math.random()-0.5)*8,vy:-Math.random()*5-1,
+    life:22+Math.random()*22,maxLife:44,color:col,size:sz||3,type:'burst'});
+}
+function spawnDmg(x,y,tgt) {
+  const d=Math.floor(Math.random()*45)+12, cr=Math.random()<0.18;
+  dmgNums.push({x:x+rand(15),y,text:cr?`${d}!`:`${d}`,color:cr?'#F8D830':'#FFF',
+    vy:-3,life:48,maxLife:48,crit:cr,size:cr?20:15});
+  if(tgt==='enemy'){hpE.t=Math.max(8,hpE.t-d*0.25);if(hpE.t<15)hpE.t=75+Math.random()*25;}
+  else{hpP.t=Math.max(12,hpP.t-d*0.18);if(hpP.t<20)hpP.t=80+Math.random()*20;}
+}
+
+function atkAuraSphere() {
+  const sx=pPos.x+140,sy=pPos.y+80,ex=ePos.x+90,ey=ePos.y+80;
+  for(let i=0;i<12;i++) setTimeout(()=>spawnP(sx+rand(20),sy+rand(20),3,'#3888F8',3),i*35);
+  setTimeout(()=>{projectiles.push({x:sx,y:sy,tx:ex,ty:ey,speed:14,size:16,
+    color:'#3898F8',glow:'#1050D0',trail:true,life:120,
+    onHit:()=>{screenShake(12);flashScreen(0.5);spawnP(ex,ey,28,'#3898F8',5);spawnP(ex,ey,12,'#FFF',3);spawnDmg(ex,ey,'enemy');}
+  });},500);
+}
+function atkCombat() {
+  const tx=ePos.x+90,ty=ePos.y+80;let h=0;
+  const iv=setInterval(()=>{screenShake(7);spawnP(tx+rand(40),ty+rand(40),8,'#F8D830',3);
+    flashScreen(0.2);spawnDmg(tx+rand(20),ty-15,'enemy');h++;if(h>=4)clearInterval(iv);},200);
+}
+function atkSpeed() {
+  for(let i=0;i<12;i++) setTimeout(()=>{const ly=180+Math.random()*220;
+    particles.push({x:0,y:ly,vx:28+Math.random()*12,vy:0,life:16,maxLife:16,color:'#B0C0F0',size:2,w:50+Math.random()*50,type:'speedline'});},i*25);
+  setTimeout(()=>{const tx=ePos.x+90,ty=ePos.y+80;screenShake(14);flashScreen(0.7);spawnP(tx,ty,22,'#D8D8FF',4);spawnDmg(tx,ty,'enemy');},500);
+}
+function eAtkFire() {
+  const sx=ePos.x+50,sy=ePos.y+90,tx=pPos.x+120,ty=pPos.y+80;
+  for(let i=0;i<20;i++) setTimeout(()=>{const p=i/20;
+    spawnP(sx+(tx-sx)*p+rand(10),sy+(ty-sy)*p+rand(10),3,i%2?'#F8A030':'#F04020',3);},i*30);
+  setTimeout(()=>{screenShake(8);spawnP(tx,ty,18,'#F8A030',4);spawnDmg(tx,ty,'player');},650);
+}
+function eAtkThunder() {
+  const tx=pPos.x+110,ty=pPos.y+10;
+  for(let i=0;i<3;i++) setTimeout(()=>{const bx=tx+rand(30);
+    for(let j=0;j<12;j++) particles.push({x:bx+rand(6),y:j*30,vx:rand(2),vy:3,life:12,maxLife:12,
+      color:j%2?'#F8F830':'#FFF',size:4+Math.random()*3,type:'spark'});
+    flashScreen(0.4);screenShake(5);},i*230);
+  setTimeout(()=>spawnDmg(tx,ty+50,'player'),700);
+}
+function eAtkIce() {
+  const sx=ePos.x+50,sy=ePos.y+90,tx=pPos.x+120,ty=pPos.y+80;
+  projectiles.push({x:sx,y:sy,tx,ty,speed:11,size:12,color:'#90D8F8',glow:'#40A0D0',trail:true,life:120,
+    onHit:()=>{screenShake(8);flashScreen(0.35);spawnP(tx,ty,20,'#B0E8F8',3);spawnDmg(tx,ty,'player');}});
+}
+function triggerAtk() {
+  const pa=[atkAuraSphere,atkCombat,atkSpeed], ea=[eAtkFire,eAtkThunder,eAtkIce];
+  if(Math.random()>0.4) pa[Math.floor(Math.random()*pa.length)]();
+  else ea[Math.floor(Math.random()*ea.length)]();
+}
+
+// ========== PARTICLE UPDATES ==========
+function updateParts() {
+  for(let i=particles.length-1;i>=0;i--) {
+    const p=particles[i]; p.x+=p.vx; p.y+=p.vy;
+    if(p.type!=='speedline'&&p.type!=='spark'&&p.type!=='rain') p.vy+=0.12;
+    p.life--;
+    if(p.life<=0||p.y>460){particles.splice(i,1);continue;}
+    const a=Math.min(1,p.life/(p.maxLife*0.35));
+    ctx.globalAlpha=a;
+    if(p.type==='speedline'){ctx.fillStyle=p.color;ctx.fillRect(p.x,p.y,p.w,2);}
+    else if(p.type==='rain'){ctx.fillStyle=p.color;ctx.fillRect(p.x,p.y,1,5);}
+    else{ctx.shadowColor=p.color;ctx.shadowBlur=p.size;ctx.fillStyle=p.color;
+      ctx.fillRect(p.x-p.size/2,p.y-p.size/2,p.size,p.size);ctx.shadowBlur=0;}
+    ctx.globalAlpha=1;
+  }
+}
+function updateProj() {
+  for(let i=projectiles.length-1;i>=0;i--) {
+    const p=projectiles[i],dx=p.tx-p.x,dy=p.ty-p.y,d=Math.sqrt(dx*dx+dy*dy);
+    if(d<p.speed*2){if(p.onHit)p.onHit();projectiles.splice(i,1);continue;}
+    p.x+=(dx/d)*p.speed;p.y+=(dy/d)*p.speed;p.life--;
+    if(p.life<=0){projectiles.splice(i,1);continue;}
+    if(p.trail&&frame%2===0) particles.push({x:p.x,y:p.y,vx:rand(1),vy:rand(1),
+      life:10,maxLife:10,color:p.glow,size:p.size*0.5,type:'burst'});
+    ctx.shadowColor=p.glow;ctx.shadowBlur=18;ctx.fillStyle=p.color;
+    ctx.beginPath();ctx.arc(p.x,p.y,p.size,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle='#FFF';ctx.beginPath();ctx.arc(p.x,p.y,p.size*0.35,0,Math.PI*2);ctx.fill();
+    ctx.shadowBlur=0;
+  }
+}
+function updateDmg() {
+  for(let i=dmgNums.length-1;i>=0;i--) {
+    const d=dmgNums[i];d.y+=d.vy;d.vy+=0.06;d.life--;
+    if(d.life<=0){dmgNums.splice(i,1);continue;}
+    ctx.globalAlpha=Math.min(1,d.life/(d.maxLife*0.3));
+    ctx.font=`${d.size}px "Press Start 2P"`;
+    ctx.shadowColor=d.crit?'#F08020':'#000';ctx.shadowBlur=d.crit?10:4;
+    ctx.fillStyle=d.color;ctx.fillText(d.text,d.x,d.y);
+    ctx.shadowBlur=0;ctx.globalAlpha=1;
+  }
+}
+
+// ========== WEATHER HELPERS ==========
+function getESprite() {
+  if(!wx) return 'castform';
+  const t=wx.temperature_f||70,r=wx.rain_rate_inhr||0,w=wx.wind_speed_mph||0,d=wx.dewpoint_f||50;
+  if(t>=100) return 'groudon'; if(r>0.1&&w>15) return 'raikou'; if(r>0.1) return 'politoed';
+  if(w>15) return 'pidgeot'; if(t>=90) return 'charizard'; if(d>=72) return 'tentacruel';
+  if(t>=75) return 'flareon'; if(t<=32) return 'articuno'; return 'castform';
+}
+function getWxName() {
+  if(!wx) return 'WEATHER';
+  const t=wx.temperature_f||70,r=wx.rain_rate_inhr||0,w=wx.wind_speed_mph||0,d=wx.dewpoint_f||50;
+  if(t>=100) return 'GROUDON'; if(r>0.5) return 'MONSOON'; if(r>0.1&&w>15) return 'RAIKOU';
+  if(r>0.1) return 'POLITOED'; if(w>25) return 'TYPHOON'; if(w>15) return 'PIDGEOT';
+  if(t>=90) return 'CHARIZARD'; if(d>=72) return 'TENTACRUEL'; if(t>=75) return 'FLAREON';
+  if(t<=32) return 'ARTICUNO'; if(t<=45) return 'COLD SNAP'; return 'CASTFORM';
+}
+
+function genMsgs() {
+  if(!wx) return ['Searching for wild WEATHER...'];
+  const n=getWxName(),t=(wx.temperature_f||0).toFixed(0),f=(wx.feels_like_f||0).toFixed(0);
+  const h=wx.humidity||0,d=(wx.dewpoint_f||0).toFixed(0);
+  const dl=d>=75?'OPPRESSIVE':d>=65?'MUGGY':d>=55?'STICKY':'COMFORTABLE';
+  const ws=(wx.wind_speed_mph||0).toFixed(1),wg=(wx.wind_gust_mph||0).toFixed(1);
+  const wd=wx.wind_dir_cardinal||'',rr=(wx.rain_rate_inhr||0).toFixed(2),rd=(wx.daily_rain_in||0).toFixed(2);
+  const pr=(wx.pressure_rel_inhg||0).toFixed(2),uv=(wx.uv_index||0).toFixed(0);
+  const it=(wx.indoor_temp_f||0).toFixed(0),ih=wx.indoor_humidity||0;
+  const eff=parseFloat(t)>=95?"It's super effective!":parseFloat(t)>=85?"A critical hit!":
+    parseFloat(t)<=35?"It's not very effective...":"";
+  return [
+    `Wild ${n} appeared! Temperature: ${t}°F! ${eff}`,
+    `${n} used HEAT WAVE! Feels like ${f}°F! Humidity at ${h}%!`,
+    `The dew point is ${dl}! ${d}°F! ${parseFloat(d)>=70?'The air is thick!':''}`,
+    `LUCARIO used AURA SPHERE! Wind: ${ws} mph ${wd}! Gusts: ${wg}!`,
+    parseFloat(rr)>0?`${n} used RAIN DANCE! ${rr} in/hr! Today: ${rd}"!`:
+      `The skies hold steady. Total rain today: ${rd}".`,
+    `Pressure: ${pr}" Hg. UV Index: ${uv}. The battle rages on!`,
+    `LUCARIO used CALM MIND! Indoor: ${it}°F, ${ih}% RH. Cozy!`,
+    `${n} watches carefully... What will happen next?`,
+  ];
+}
+
+// ========== INTRO ==========
+function drawIntro() {
+  introTimer++;
+  if(introTimer<30){ctx.fillStyle='#000';ctx.fillRect(0,0,W,H);return;}
+  if(introTimer<70){const p=(introTimer-30)/40,e=1-Math.pow(1-p,3);
+    ctx.save();ctx.translate((1-e)*W,0);drawDynamicBg();ctx.restore();return;}
+  if(introTimer<110){drawDynamicBg();drawTextBox('Wild '+getWxName()+' appeared!');return;}
+  if(introTimer<180){drawDynamicBg();const p=(introTimer-110)/70,e=1-Math.pow(1-p,3);
+    drawSpr(getESprite(),W+100-e*(W+100-ePos.x),ePos.y,2.5,0);
+    drawSpr('lucarioBack',-200+e*(pPos.x+200),pPos.y,2.8,0);
+    drawTextBox('Wild '+getWxName()+' appeared!');return;}
+  if(introTimer<215){drawDynamicBg();const p=(introTimer-180)/35;
+    drawSpr(getESprite(),ePos.x,ePos.y,2.5,0);
+    drawSpr('lucarioBack',pPos.x,pPos.y,2.8,p>0.5?0:0.35);
+    ctx.globalAlpha=(1-p)*0.4;ctx.shadowColor='#3878D0';ctx.shadowBlur=35;ctx.fillStyle='#2858A8';
+    ctx.beginPath();ctx.arc(pPos.x+130,pPos.y+120,80*(1-p)+30,0,Math.PI*2);ctx.fill();
+    ctx.shadowBlur=0;ctx.globalAlpha=1;
+    spawnP(pPos.x+130+rand(20),pPos.y+80+Math.random()*40,2,'#3898F8',3);
+    drawTextBox('Go! LUCARIO!');return;}
+  phase='idle';textQ=genMsgs();curText=textQ[0];dispText='';charIdx=0;
+}
+
+// ========== MAIN ==========
+function render(ts) {
+  const dt=ts-lastTime;lastTime=ts;frame++;
+  if(shk.i>0.4){shk.x=(Math.random()-0.5)*shk.i*2;shk.y=(Math.random()-0.5)*shk.i*2;shk.i*=0.88;}
+  else{shk.x=0;shk.y=0;shk.i=0;}
+  ctx.save();ctx.translate(shk.x,shk.y);
+  ctx.fillStyle='#000';ctx.fillRect(-10,-10,W+20,H+20);
+
+  if(phase==='intro'){drawIntro();updateParts();ctx.restore();requestAnimationFrame(render);return;}
+
+  drawDynamicBg();
+
+  const eBob=Math.sin(frame*0.03)*5,pBob=Math.sin(frame*0.035+1)*4;
+  drawSpr(getESprite(),ePos.x,ePos.y+eBob,2.5,0);
+  drawSpr('lucarioBack',pPos.x,pPos.y+pBob,2.8,0);
+
+  // Lucario aura
+  ctx.globalAlpha=0.05+Math.sin(frame*0.04)*0.025;
+  ctx.shadowColor='#3070C0';ctx.shadowBlur=25;ctx.fillStyle='#2050A0';
+  ctx.beginPath();ctx.arc(pPos.x+130,pPos.y+120+pBob,70,0,Math.PI*2);ctx.fill();
+  ctx.shadowBlur=0;ctx.globalAlpha=1;
+
+  drawEnemyHUD();
+  drawPlayerHUD();
+  drawWeatherPanels();
+
+  updateParts();updateProj();updateDmg();
+
+  if(flashA>0.01){ctx.globalAlpha=flashA;ctx.fillStyle='#FFF';ctx.fillRect(-10,-10,W+20,H+20);
+    ctx.globalAlpha=1;flashA*=0.82;}
+
+  // Rare attacks (30-75s)
+  atkCD+=dt||16;
+  if(atkCD>=nextAtk){atkCD=0;nextAtk=30000+Math.random()*45000;triggerAtk();}
+
+  // Typewriter (slower: 38ms per char, 6.5s hold)
+  tTimer+=dt||16;
+  if(charIdx<curText.length){if(tTimer>=38){tTimer=0;charIdx++;dispText=curText.substring(0,charIdx);tDone=false;}}
+  else{tDone=true;tWait+=dt||16;
+    if(tWait>6500){tWait=0;mIdx=(mIdx+1)%textQ.length;curText=textQ[mIdx];dispText='';charIdx=0;tDone=false;}}
+  drawTextBox(dispText,tDone);
+  drawClock();
+
+  if(wx){hpE.t=Math.max(8,Math.min(100,hpE.t));hpP.t=Math.max(12,Math.min(100,hpP.t));}
+  hpE.c+=(hpE.t-hpE.c)*0.035;hpP.c+=(hpP.t-hpP.c)*0.035;
+  ctx.restore();requestAnimationFrame(render);
+}
+
+// ========== FETCH ==========
+async function fetchWx() {
+  try{const r=await fetch(API);if(!r.ok)throw new Error(r.status);wx=await r.json();
+    if(phase!=='intro')textQ=genMsgs();hpE.t=wx.humidity||50;
+    const cd=Math.abs((wx.indoor_humidity||40)-45);hpP.t=Math.max(20,100-cd*2);
+  }catch(e){console.error('Fetch:',e);}
+}
+fetchWx().then(()=>{requestAnimationFrame(render);});
+setInterval(fetchWx,15000);
+</script>
+</body>
+</html>
